@@ -1,0 +1,453 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <title>JS学习笔记框架 - 数据库版</title>
+    <style>
+        /* 保留原有样式，无修改 */
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+            font-family: "Microsoft YaHei", sans-serif;
+        }
+        body {
+            padding: 20px;
+            background: #f5f5f5;
+        }
+        .container {
+            max-width: 1000px;
+            margin: 0 auto;
+            background: #fff;
+            padding: 20px;
+            border-radius: 8px;
+            box-shadow: 0 2px 10px rgba(0,0,0,0.1);
+        }
+        .operation-tips {
+            margin-bottom: 20px;
+            padding: 10px;
+            background: #e8f4f8;
+            border-left: 4px solid #4299e1;
+            font-size: 14px;
+            color: #333;
+        }
+        .node-tree {
+            margin: 20px 0;
+            padding-left: 20px;
+        }
+        .node-item {
+            margin: 8px 0;
+            line-height: 1.6;
+        }
+        .node-name {
+            padding: 4px 8px;
+            border-radius: 4px;
+            cursor: pointer;
+            display: inline-block;
+        }
+        .node-name:hover {
+            background: #e8f4f8;
+        }
+        .node-name.active {
+            background: #4299e1;
+            color: #fff;
+        }
+        .node-content {
+            margin: 4px 0 4px 20px;
+            padding: 8px;
+            background: #f8f8f8;
+            border-radius: 4px;
+            font-size: 14px;
+            color: #666;
+            display: none;
+        }
+        .node-content.show {
+            display: block;
+        }
+        .node-input {
+            margin: 10px 0;
+            display: flex;
+            gap: 10px;
+        }
+        .node-input input {
+            flex: 1;
+            padding: 8px 12px;
+            border: 1px solid #ddd;
+            border-radius: 4px;
+            outline: none;
+        }
+        .node-input input:focus {
+            border-color: #4299e1;
+        }
+        .node-input button {
+            padding: 8px 16px;
+            background: #4299e1;
+            color: #fff;
+            border: none;
+            border-radius: 4px;
+            cursor: pointer;
+        }
+        .node-input button:hover {
+            background: #3182ce;
+        }
+        .match-tips {
+            margin: 10px 0;
+            padding: 8px;
+            border-radius: 4px;
+            font-size: 14px;
+            display: none;
+        }
+        .match-tips.success {
+            background: #e6fffa;
+            color: #38b2ac;
+            display: block;
+        }
+        .match-tips.error {
+            background: #fed7d7;
+            color: #e53e3e;
+            display: block;
+        }
+    </style>
+</head>
+<body>
+<div class="container">
+    <div class="operation-tips">
+        📌 操作说明：<br>
+        1. 双击 Shift 键 → 打开根节点创建弹窗<br>
+        2. 点击选中节点后按 Tab 键 → 创建该节点的子节点<br>
+        3. 输入节点名称时，自动匹配已有/相似节点并跳转<br>
+        📝 数据已同步至SQLite数据库，刷新不丢失
+    </div>
+
+    <div class="node-input">
+        <input type="text" id="nodeInput" placeholder="输入节点名称（如：变量提升）">
+        <button id="confirmBtn">确认创建/定位</button>
+    </div>
+    <div class="match-tips" id="matchTips"></div>
+
+    <div class="node-tree" id="nodeTree"></div>
+</div>
+
+<script>
+    class NoteKnowledgeFramework {
+        constructor() {
+            // 基础配置
+            this.baseUrl = 'http://localhost:3000/api'; // 后端接口地址
+            this.similarityThreshold = 0.7; // 相似度阈值
+            this.selectedNode = null; // 当前选中节点
+            // DOM缓存
+            this.domCache = {
+                nodeInput: document.getElementById('nodeInput'),
+                confirmBtn: document.getElementById('confirmBtn'),
+                matchTips: document.getElementById('matchTips'),
+                nodeTree: document.getElementById('nodeTree')
+            };
+            // 双击Shift状态
+            this.shiftClickCount = 0;
+            this.shiftClickTimer = null;
+
+            // 初始化
+            this.initEvent();
+            this.loadNodesFromDB(); // 从数据库加载节点
+        }
+
+        /**
+         * 初始化事件监听
+         */
+        initEvent() {
+            const { nodeInput, confirmBtn, nodeTree } = this.domCache;
+
+            // 确认按钮
+            confirmBtn.addEventListener('click', async () => {
+                const command = nodeInput.value.trim();
+                if (!command) {
+                    this.showTips('请输入节点名称！', 'error');
+                    return;
+                }
+                await this.handleInput(command);
+                nodeInput.value = '';
+            });
+
+            // 节点点击
+            nodeTree.addEventListener('click', (e) => {
+                const nodeNameEl = e.target.closest('.node-name');
+                if (nodeNameEl) {
+                    // 选中样式
+                    document.querySelectorAll('.node-name.active').forEach(el => el.classList.remove('active'));
+                    nodeNameEl.classList.add('active');
+                    // 显示内容
+                    const contentEl = nodeNameEl.nextElementSibling;
+                    document.querySelectorAll('.node-content.show').forEach(el => el.classList.remove('show'));
+                    contentEl.classList.add('show');
+                    // 更新选中节点
+                    this.selectedNode = JSON.parse(nodeNameEl.dataset.node);
+                }
+            });
+
+            // 键盘事件
+            document.addEventListener('keydown', async (e) => {
+                // 双击Shift创建根节点
+                if (e.key === 'Shift') {
+                    this.shiftClickCount++;
+                    clearTimeout(this.shiftClickTimer);
+                    this.shiftClickTimer = setTimeout(() => this.shiftClickCount = 0, 500);
+                    if (this.shiftClickCount === 2) {
+                        await this.createRootNode();
+                        this.shiftClickCount = 0;
+                    }
+                }
+
+                // Tab创建子节点
+                if (e.key === 'Tab' && this.selectedNode) {
+                    e.preventDefault();
+                    const childName = prompt(`请输入【${this.selectedNode.name}】的子节点名称：`);
+                    if (childName?.trim()) {
+                        await this.addNode({
+                            command: childName.trim(),
+                            nodeName: childName.trim(),
+                            parentName: this.selectedNode.name,
+                            content: ''
+                        });
+                        await this.loadNodesFromDB();
+                        this.showTips(`已创建子节点：${childName.trim()}`, 'success');
+                    }
+                }
+
+                // 回车触发确认
+                if (e.key === 'Enter' && document.activeElement === nodeInput) {
+                    this.domCache.confirmBtn.click();
+                }
+            });
+        }
+
+        /**
+         * 显示提示
+         */
+        showTips(msg, type) {
+            const { matchTips } = this.domCache;
+            matchTips.textContent = msg;
+            matchTips.className = `match-tips ${type}`;
+            setTimeout(() => matchTips.classList.remove('success', 'error'), 3000);
+        }
+
+        /**
+         * 从数据库加载所有节点
+         */
+        async loadNodesFromDB() {
+            try {
+                const res = await fetch(`${this.baseUrl}/nodes`);
+                const data = await res.json();
+                if (data.success) {
+                    // 构建树形结构
+                    const tree = this.buildTree(data.data);
+                    this.renderTree(tree);
+                    // 默认选中第一个节点
+                    if (data.data.length && !this.selectedNode) {
+                        this.selectedNode = data.data[0];
+                    }
+                } else {
+                    this.showTips(`加载失败：${data.message}`, 'error');
+                }
+            } catch (err) {
+                this.showTips(`网络错误：${err.message}`, 'error');
+                console.error('加载节点失败：', err);
+            }
+        }
+
+        /**
+         * 扁平数据转树形结构
+         */
+        buildTree(nodes) {
+            const root = { name: 'root', children: [] };
+            // 先映射所有节点
+            const nodeMap = new Map();
+            nodes.forEach(node => {
+                nodeMap.set(node.name, {
+                    id: node.id,
+                    name: node.name,
+                    content: node.content,
+                    children: [],
+                    command: node.command
+                });
+            });
+            // 构建父子关系
+            nodes.forEach(node => {
+                const parentName = node.parent_name;
+                const currentNode = nodeMap.get(node.name);
+                if (parentName === 'root') {
+                    root.children.push(currentNode);
+                } else if (nodeMap.has(parentName)) {
+                    nodeMap.get(parentName).children.push(currentNode);
+                } else {
+                    root.children.push(currentNode); // 父节点不存在则归为根节点
+                }
+            });
+            return root;
+        }
+
+        /**
+         * 创建根节点
+         */
+        async createRootNode() {
+            const rootName = prompt('请输入新根节点名称（默认：JS学习笔记）：', 'JS学习笔记');
+            if (rootName?.trim()) {
+                // 先检查是否存在
+                const matchRes = await this.matchNode(rootName.trim());
+                if (matchRes.data) {
+                    this.showTips(`根节点【${rootName.trim()}】已存在，自动定位`, 'success');
+                    this.scrollToNode(rootName.trim());
+                    return;
+                }
+                // 创建新节点
+                await this.addNode({
+                    command: rootName.trim(),
+                    nodeName: rootName.trim(),
+                    parentName: 'root',
+                    content: ''
+                });
+                await this.loadNodesFromDB();
+                this.showTips(`新根节点【${rootName.trim()}】创建成功`, 'success');
+            }
+        }
+
+        /**
+         * 匹配节点（调用后端接口）
+         */
+        async matchNode(command) {
+            try {
+                const res = await fetch(`${this.baseUrl}/match`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        command,
+                        similarityThreshold: this.similarityThreshold
+                    })
+                });
+                return await res.json();
+            } catch (err) {
+                this.showTips(`匹配失败：${err.message}`, 'error');
+                return { success: false, data: null };
+            }
+        }
+
+        /**
+         * 添加/更新节点
+         */
+        async addNode({ command, nodeName, parentName, content }) {
+            try {
+                const res = await fetch(`${this.baseUrl}/node`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        id: Date.now().toString(),
+                        name: nodeName,
+                        parent_name: parentName,
+                        content,
+                        command
+                    })
+                });
+                const data = await res.json();
+                if (!data.success) {
+                    this.showTips(`操作失败：${data.message}`, 'error');
+                }
+                return data;
+            } catch (err) {
+                this.showTips(`网络错误：${err.message}`, 'error');
+                return { success: false };
+            }
+        }
+
+        /**
+         * 处理输入指令
+         */
+        async handleInput(command) {
+            // 调用后端匹配接口
+            const matchRes = await this.matchNode(command);
+            if (!matchRes.success) return;
+
+            if (matchRes.data) {
+                // 匹配到节点
+                const similarity = matchRes.similarity;
+                const tipMsg = similarity === 1
+                    ? `✅ 精确匹配到节点：【${matchRes.data.name}】，已自动定位`
+                    : `✅ 相似匹配到节点：【${matchRes.data.name}】（相似度：${(similarity * 100).toFixed(1)}%），已自动定位`;
+                this.showTips(tipMsg, 'success');
+                // 定位节点
+                this.scrollToNode(matchRes.data.name);
+                // 更新选中节点
+                this.selectedNode = matchRes.data;
+            } else {
+                // 无匹配，创建新节点
+                const parentName = this.selectedNode?.name || 'root';
+                await this.addNode({
+                    command,
+                    nodeName: command,
+                    parentName,
+                    content: ''
+                });
+                await this.loadNodesFromDB();
+                this.showTips(`❌ 未匹配到指令【${command}】，已创建新节点`, 'error');
+                // 定位新节点
+                this.scrollToNode(command);
+            }
+        }
+
+        /**
+         * 滚动到指定节点
+         */
+        scrollToNode(nodeName) {
+            const nodeEl = Array.from(document.querySelectorAll('.node-name')).find(
+                el => el.textContent.trim() === nodeName
+            );
+            if (nodeEl) {
+                // 选中样式
+                document.querySelectorAll('.node-name.active').forEach(el => el.classList.remove('active'));
+                nodeEl.classList.add('active');
+                // 滚动
+                nodeEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                // 显示内容
+                const contentEl = nodeEl.nextElementSibling;
+                document.querySelectorAll('.node-content.show').forEach(el => el.classList.remove('show'));
+                contentEl.classList.add('show');
+            }
+        }
+
+        /**
+         * 递归渲染节点树
+         */
+        renderNodeHtml(currentNode, level = 0) {
+            const paddingLeft = level * 20;
+            // 序列化节点数据存储在DOM
+            const nodeData = JSON.stringify(currentNode);
+            return `
+                <div class="node-item" style="padding-left: ${paddingLeft}px;">
+                    <div class="node-name" data-node="${nodeData}">
+                        ${currentNode.name}
+                    </div>
+                    <div class="node-content">
+                        ${currentNode.content || '暂无内容，点击节点后按Tab可添加子节点'}
+                    </div>
+                    ${currentNode.children.map(child => this.renderNodeHtml(child, level + 1)).join('')}
+                </div>
+            `;
+        }
+
+        /**
+         * 渲染节点树到DOM
+         */
+        renderTree(tree) {
+            const { nodeTree } = this.domCache;
+            const rootChildren = tree.children.length
+                ? tree.children.map(child => this.renderNodeHtml(child, 0)).join('')
+                : '<div class="node-item">暂无节点，双击Shift创建根节点</div>';
+            nodeTree.innerHTML = rootChildren;
+        }
+    }
+
+    // 初始化
+    window.onload = () => {
+        new NoteKnowledgeFramework();
+    };
+</script>
+</body>
+</html>
